@@ -17,7 +17,7 @@
 ## 前置条件
 
 - Cloudflare 账号（免费）。
-- Node.js 22+（Wrangler v4 要求 `>=22.0.0`）。
+- Node.js `22.19.0` 或更新版本。
 
 ## 部署
 
@@ -92,17 +92,11 @@ npm run agent
 
 Worker 以开放 CORS 的纯 JSON 暴露 `GET /api/stats`，所以 iOS 小部件运行时可以直接调用。当 `PUBLIC_STATS_ENABLED=1` 时，它也能暴露无需鉴权的 `GET /api/public/stats` 供公开看板使用；该响应会省略每设备记录和账号标识。
 
-开启公开端点：
-
-```bash
-npx wrangler secret put PUBLIC_STATS_ENABLED   # enter 1
-```
-
-不设置则保持 `/api/public/stats` 关闭。
+开启公开端点：在 Cloudflare dashboard 打开这个 Worker，进入 **Settings → Variables and Secrets → Add**，类型选 **Text**，把 `PUBLIC_STATS_ENABLED` 设为 `1`，再点 **Deploy**。dashboard 会直接显示当前值，`keep_vars = true` 会在重新部署时保留它。不设置则保持 `/api/public/stats` 关闭。
 
 ### Widgy
 
-选 **async / no main()** 模板。使用 `?secret=` 查询字符串鉴权：Widgy 那个隐藏的 WKWebView 可能会卡在 `Authorization: Bearer` 触发的 CORS 预检上，而 URL 会留在设备本地的 Widgy 配置里，所以密钥不会进入外部日志。
+选 **async / no main()** 模板。使用 `?secret=` 查询字符串鉴权：Widgy 那个隐藏的 WKWebView 可能会卡在 `Authorization: Bearer` 触发的 CORS 预检上。这是有限兼容路径：URL 里的密钥可能进入代理、平台或历史日志。能设 Header 的客户端请走 Header。
 
 最简版本，只要一个数字：
 
@@ -240,26 +234,24 @@ iOS 小部件没有省电的推送通道，所以运行时会自行每隔几分�
 | GET    | `/api/health`              | 无     | 存活探针 + 设备数                          |
 | GET    | `/api/public/stats`        | 无     | `PUBLIC_STATS_ENABLED=1` 时提供不含 devices/账号 id 的公开聚合统计 |
 | GET    | `/api/stats`               | 密钥   | 聚合统计（today / month / allTime）        |
-| GET    | `/api/stats/stream`        | 密钥   | SSE 流，每次 ingest 都推送                 |
+| GET    | `/api/stats/stream`        | 密钥   | SSE 快照与合并后的实时变更                 |
 | GET    | `/api/devices`             | 密钥   | 原始的每设备记录                          |
 | POST   | `/api/ingest`              | 密钥   | 更新某个设备的用量摘要                    |
 | DELETE | `/api/devices/{deviceId}`  | 密钥   | 删除一条设备记录                          |
 
-密钥有三种接受方式（任一即可）：
+密钥有三种接受方式（任一即可）。请优先使用 Header；`?secret=` 仅作为有限兼容 / 迁移路径保留：
 
 1. `Authorization: Bearer <secret>`：agent、小部件，以及任何服务器 / 桌面客户端首选。
 2. `x-token-monitor-secret: <secret>`：无法设置 `Authorization` 的客户端的后备方案。
-3. `?secret=<secret>` 查询字符串：针对 iOS 小部件运行时（Widgy、Scriptable）的变通方案，它们的 WKWebView 难以处理 `Authorization` 头的 CORS 预检。只在 URL 留在设备本地的客户端上使用。
+3. `?secret=<secret>` 查询字符串：iOS 小部件运行时（Widgy、Scriptable）的有限兼容 / 迁移路径，它们的 WKWebView 难以处理 `Authorization` 头的 CORS 预检。URL 里的密钥可能进入代理、平台或历史日志。新客户端应改走 Header。
 
 密钥是必需的。当 `TOKEN_MONITOR_SECRET` 未设置时，所有数据路由都返回 `503 secret_required`，只有 `/api/health` 和可选开启的 `/api/public/stats` 会响应。请在部署前（或部署时）设置它。
 
 ## 存储与成本
 
-设备记录存放在 Durable Object 的 SQLite 存储里，以 `dev:<deviceId>` 为键。每次 ingest 写一行；读取时在内存中聚合所有行。对于小团队（≤ 10 台设备，每台每分钟一次 ingest），这远在免费计划限额之内：
+设备记录存放在 Durable Object 的 SQLite 存储中，以 `dev:<deviceId>` 为键。同步上传也可能存储会话和项目详情。当前限额和费率请参阅 [Cloudflare Durable Object 存储定价](https://developers.cloudflare.com/durable-objects/platform/pricing/#sqlite-storage-backend)。
 
-- Worker 请求：≤ 15k/天，免费额度为 100k/天
-- DO SQL 读/写：≤ 30k/天，免费额度为数百万
-- DO 存储：总共几 KB
+在 Workers 免费套餐下，通常最先用完的是写入行数（rows written）。桌面应用在**实时**同步模式下，每次用量更新都会写入几行；只要有受追踪的工具在运行，实时模式每隔几秒就会上传一次。多台设备全天高强度使用时，可能超过免费套餐的每日行数限额。超出后，上传会失败，直到每日额度重置。若要控制在限额内，可在部分或全部设备上把**设置 → 多设备同步 → 同步上传频率**设为**每 10 分钟**或更长，或者升级到 Workers 付费套餐。
 
 ## Tail 日志
 
@@ -268,3 +260,10 @@ npm run tail
 ```
 
 实时流式输出 Worker + Durable Object 日志。
+
+
+## 可选共享内容
+
+`TOKEN_MONITOR_SYNC_SESSION_TITLES` 是服务端标题接收权限，未设置时默认关闭。请在 Cloudflare dashboard 管理；`keep_vars = true` 会在重新部署时保留 dashboard 变量。`wrangler.toml` 中明确声明的变量仍会覆盖 dashboard 值。只有需要允许设备发送标题时才设为 `"true"`；设备仍需单独选择加入，通过身份验证访问 `/api/sync/content`，并与 `/api/sync/titles/:deviceId` 协商。关闭权限会清除离线设备已保存的标题，并使已启用的代次令牌失效。公开统计始终不包含标题、共享设置及其版本标记。
+
+经过身份验证的 `/api/sync/settings/modelAliases`、`/api/sync/settings/customPricing` 和 `/api/sync/settings/limitAccountPresentation` 只保存有大小限制的共享分组，使用整数 `baseRevision` 进行比较并交换（CAS）。从未初始化的值为 `null`；主动清空的分组具有正数修订版本。过期写入返回 `409` 和当前分组，客户端必须先刷新并处理冲突。私有统计和 SSE 通过 `syncSettingsRevisions` 通知变化。设置和标题策略使用独立于 `dev:` 的存储前缀；删除设备仍会保留已禁用的策略记录，防止旧上传恢复标题。完整请求格式见主项目的 `docs/API.md`。Hub 客户端／主机模式的缓存与同步、本地模式行为、共享名称优先级及绑定目标的重试，请见[自动账号呈现](../docs/API.md#automatic-account-presentation)。

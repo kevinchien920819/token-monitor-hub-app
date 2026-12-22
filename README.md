@@ -21,7 +21,7 @@ Why use this instead of the Node hub:
 ## Prerequisites
 
 - Cloudflare account (free).
-- Node.js 22+ (Wrangler v4 requires `>=22.0.0`).
+- Node.js `22.19.0` or later.
 
 ## Deploy
 
@@ -103,20 +103,19 @@ widget runtimes can call it directly. It can also expose `GET /api/public/stats`
 without auth for public dashboards when `PUBLIC_STATS_ENABLED=1`; that response
 omits per-device records and account identifiers.
 
-To enable the public endpoint:
-
-```bash
-npx wrangler secret put PUBLIC_STATS_ENABLED   # enter 1
-```
-
-Leave it unset to keep `/api/public/stats` disabled.
+To enable the public endpoint, open the Worker in the Cloudflare dashboard,
+go to **Settings → Variables and Secrets → Add**, choose type **Text**, and set
+`PUBLIC_STATS_ENABLED` to `1`, then select **Deploy**. The dashboard shows the
+current value, and `keep_vars = true` preserves it across deployments. Leave it
+unset to keep `/api/public/stats` disabled.
 
 ### Widgy
 
 Pick the **async / no main()** template. Use the `?secret=` query-string
 auth — Widgy's invisible WKWebView can trip over the CORS preflight that
-`Authorization: Bearer` triggers, and the URL stays on-device in the Widgy
-config, so the secret never hits an external log.
+`Authorization: Bearer` triggers. Treat this as a limited compatibility
+path: a secret in the URL can appear in proxy, platform, and history logs.
+Prefer a header from any client that can set one.
 
 Minimum version — just one number:
 
@@ -264,21 +263,23 @@ endpoint includes account hashes for de-duplication. When enabled,
 | GET    | `/api/health`              | none   | Liveness probe + device count              |
 | GET    | `/api/public/stats`        | none   | Public aggregate stats without devices/account ids when `PUBLIC_STATS_ENABLED=1` |
 | GET    | `/api/stats`               | secret | Aggregated stats (today / month / allTime) |
-| GET    | `/api/stats/stream`        | secret | SSE stream, push on every ingest           |
+| GET    | `/api/stats/stream`        | secret | SSE snapshot plus coalesced live changes   |
 | GET    | `/api/devices`             | secret | Raw per-device records                     |
 | POST   | `/api/ingest`              | secret | Upsert a device's usage summary            |
 | DELETE | `/api/devices/{deviceId}`  | secret | Remove a device record                     |
 
-The secret is accepted three ways (any one works):
+The secret is accepted three ways (any one works). Prefer a header; keep
+`?secret=` only as a limited compatibility / migration path:
 
 1. `Authorization: Bearer <secret>` — preferred for agents, widget, and any
    server / desktop client.
 2. `x-token-monitor-secret: <secret>` — fallback for clients that cannot set
    `Authorization`.
-3. `?secret=<secret>` query string — workaround for iOS widget runtimes
-   (Widgy, Scriptable) whose WKWebView struggles with CORS preflight for the
-   `Authorization` header. Only use this from clients where the URL stays
-   local to the device.
+3. `?secret=<secret>` query string — limited compatibility / migration path
+   for iOS widget runtimes (Widgy, Scriptable) whose WKWebView struggles with
+   CORS preflight for the `Authorization` header. A secret in the URL can
+   appear in proxy, platform, and history logs. New clients should send a
+   header.
 
 The secret is required. When `TOKEN_MONITOR_SECRET` is unset, every data route
 returns `503 secret_required` — only `/api/health` and the opt-in
@@ -287,13 +288,18 @@ returns `503 secret_required` — only `/api/health` and the opt-in
 ## Storage and cost
 
 Device records live in the Durable Object's SQLite storage, keyed by
-`dev:<deviceId>`. Each ingest writes one row; reads aggregate all rows in
-memory. For a small team (≤ 10 devices, one ingest per minute per device),
-this stays well inside the free plan limits:
+`dev:<deviceId>`. Sync uploads can also store session and project details.
+See [Cloudflare's Durable Object storage pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/#sqlite-storage-backend)
+for current limits and rates.
 
-- Worker requests: ≤ 15k/day vs free quota of 100k/day
-- DO SQL reads/writes: ≤ 30k/day vs free quota of millions
-- DO storage: a few KB total
+On the Workers Free plan, written rows are usually the first limit reached.
+Each usage update from a desktop app in **Live** sync mode writes a few rows,
+and Live mode uploads every few seconds while a tracked tool is active. Several
+devices in heavy use all day can exceed the free daily row limit. Once the
+limit is reached, uploads fail until the daily reset. To stay within it, set
+**Settings → Multi-device Sync → Sync upload frequency** to
+**Every 10 minutes** or longer on some or all devices, or move to the Workers
+Paid plan.
 
 ## Tail logs
 
@@ -302,3 +308,10 @@ npm run tail
 ```
 
 Streams Worker + Durable Object logs in real time.
+
+
+## Optional shared content
+
+`TOKEN_MONITOR_SYNC_SESSION_TITLES` is the server's title permission and defaults to off when absent. Manage it in the Cloudflare dashboard; `keep_vars = true` preserves dashboard variables across deployments. Variables explicitly declared in `wrangler.toml` still override dashboard values. Set this variable to `"true"` only to permit devices that separately opt in, discover `/api/sync/content` with authentication and negotiate `/api/sync/titles/:deviceId`. Disabling it purges saved titles for offline devices and invalidates enabled generation tokens. Public stats never include titles, shared settings or their version markers.
+
+Authenticated `/api/sync/settings/modelAliases`, `/api/sync/settings/customPricing` and `/api/sync/settings/limitAccountPresentation` store only the bounded shared groups, with integer `baseRevision` CAS. Never-initialized values are `null`; intentionally empty groups have a positive revision. Stale writes return `409` with the current group and require client reconciliation. Private stats/SSE announce changes through `syncSettingsRevisions`. Settings and title policies use separate storage prefixes outside `dev:`; deletion retains a disabled policy tombstone so old uploads cannot restore titles. The main project’s `docs/API.md` documents the complete request shapes. See [automatic account presentation](../docs/API.md#automatic-account-presentation) for Hub client/host caching and synchronization, local-only behavior, shared-label precedence and destination-bound retries.
